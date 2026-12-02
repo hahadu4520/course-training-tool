@@ -674,7 +674,7 @@ export default function App() {
                 setSelectedCourseId(cid);
                 loadData(cid);
               }}
-              className="max-w-[140px] sm:max-w-[210px] truncate px-3 py-1.5 rounded-xl border border-[#E6DAC8] bg-[#FFFBF4] text-sm font-semibold text-[#2D2622] focus:outline-none focus:border-[#FF7849]"
+              className="min-w-[84px] max-w-[120px] sm:max-w-[210px] truncate px-2.5 py-1.5 rounded-xl border border-[#E6DAC8] bg-[#FFFBF4] text-xs sm:text-sm font-semibold text-[#2D2622] focus:outline-none focus:border-[#FF7849]"
             >
               {courses.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -1042,13 +1042,38 @@ export default function App() {
                       </button>
                     </div>
                   ) : (
-                    <div className="rounded-2xl border border-dashed border-[#E6DAC8] py-16 text-center text-[#8C7E72] space-y-2 bg-[#FFFDF9]">
+                    <div className="rounded-2xl border border-dashed border-[#E6DAC8] py-16 px-6 text-center text-[#8C7E72] space-y-3 bg-[#FFFDF9]">
                       {currentChallenge?.status === 'pending' ? (
                         <>
                           <div className="text-3xl">⏳</div>
                           <p className="text-sm font-semibold text-[#6E6054]">
                             等待老师开启本轮挑战
                           </p>
+                        </>
+                      ) : !isViewingActive ? (
+                        <>
+                          <div className="text-3xl">📚</div>
+                          <p className="text-sm font-semibold text-[#6E6054]">
+                            当前正在查看历史课程，无法提交成果
+                          </p>
+                        </>
+                      ) : !myGroup ? (
+                        <>
+                          <div className="text-3xl">🙋</div>
+                          <p className="text-sm font-semibold text-[#6E6054]">
+                            本轮挑战正在进行中，请先加入本节课即可上传成果
+                          </p>
+                          <button
+                            onClick={handleJoinCurrentCourse}
+                            disabled={
+                              joiningCourse || myData.totalGroupsInApp >= myData.maxTotalGroups
+                            }
+                            className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#FF7849] hover:bg-[#F06535] text-white text-sm font-bold disabled:opacity-50 transition"
+                          >
+                            {joiningCourse
+                              ? '加入中...'
+                              : `以「${user.username}」加入本课（编号 #${myData.groupCount + 1}）`}
+                          </button>
                         </>
                       ) : (
                         <>
