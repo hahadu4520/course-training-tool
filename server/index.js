@@ -180,14 +180,47 @@ app.post('/api/auth/login', (req, res) => {
       let userId;
       let finalUsername;
 
-      if (existing) {
+      if (mode === 'leader_register') {
+        if (existing) {
+          if (existing.role === 'admin') {
+            throw Object.assign(new Error('该名称为系统保留账号，请换一个小组名称'), {
+              statusCode: 403,
+            });
+          }
+          throw Object.assign(
+            new Error(`「${existing.username}」已被创建，请切换到「已有小组登录」`),
+            { statusCode: 409 }
+          );
+        }
+        const leaderCount = Number(
+          db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'leader'").get().cnt
+        );
+        if (leaderCount >= MAX_TOTAL_GROUPS) {
+          throw Object.assign(
+            new Error(`已达到应用最大组别上限（共 ${MAX_TOTAL_GROUPS} 组），无法继续创建新组`),
+            { statusCode: 400 }
+          );
+        }
+        const info = db
+          .prepare('INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)')
+          .run(cleanName, hashPassword(cleanPwd), 'leader', Date.now());
+        userId = Number(info.lastInsertRowid);
+        finalUsername = cleanName;
+      } else {
+        // leader_login: only allow existing group leaders
+        if (!existing) {
+          throw Object.assign(
+            new Error(`未找到「${cleanName}」小组，请检查组名是否输错；首次参加请切换到「创建新小组」`),
+            { statusCode: 404 }
+          );
+        }
         if (existing.role === 'admin') {
           throw Object.assign(new Error('该名称为管理员账号，请切换到「老师管理员」登录'), {
             statusCode: 403,
           });
         }
         if (existing.password_hash && !verifyPassword(cleanPwd, existing.password_hash)) {
-          throw Object.assign(new Error('该组名已存在，密码错误，请核对你们组的密码'), {
+          throw Object.assign(new Error('密码错误，请核对你们组的密码'), {
             statusCode: 401,
           });
         }
@@ -199,18 +232,6 @@ app.post('/api/auth/login', (req, res) => {
         }
         userId = existing.id;
         finalUsername = existing.username;
-      } else {
-        if (getTotalGroupCount() >= MAX_TOTAL_GROUPS) {
-          throw Object.assign(
-            new Error(`已达到应用最大组别上限（共 ${MAX_TOTAL_GROUPS} 组），无法继续创建新组`),
-            { statusCode: 400 }
-          );
-        }
-        const info = db
-          .prepare('INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)')
-          .run(cleanName, hashPassword(cleanPwd), 'leader', Date.now());
-        userId = Number(info.lastInsertRowid);
-        finalUsername = cleanName;
       }
 
       let group = db

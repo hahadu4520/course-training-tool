@@ -222,8 +222,8 @@ BEGIN
 END;
 $$;
 
--- 6.2 登录 / 组长注册（最多 100 个组长账号，3 天复用同一账号不撞上限）
-CREATE OR REPLACE FUNCTION public.rpc_login(p_username TEXT, p_password TEXT, p_mode TEXT DEFAULT 'leader')
+-- 6.2 登录 / 组长创建新小组（明确区分 leader_login / leader_register / admin，防止输错字误建僵尸组）
+CREATE OR REPLACE FUNCTION public.rpc_login(p_username TEXT, p_password TEXT, p_mode TEXT DEFAULT 'leader_login')
 RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER AS $$
 DECLARE
   v_name TEXT := trim(COALESCE(p_username, ''));
@@ -259,36 +259,48 @@ BEGIN
     );
   END IF;
 
-  -- 组长登录/注册
   IF length(v_name) > 30 THEN
     RAISE EXCEPTION '小组名称最多 30 个字';
   END IF;
   IF length(v_pwd) < 3 THEN
-    RAISE EXCEPTION '请设置至少 3 位密码，避免与其他组混淆';
+    RAISE EXCEPTION '密码至少需要 3 位';
   END IF;
 
   PERFORM pg_advisory_xact_lock(99001);
   v_active_cid := public._active_course_id();
 
   SELECT * INTO v_user FROM public.users WHERE lower(username) = lower(v_name);
-  IF FOUND THEN
-    IF v_user.role = 'admin' THEN
-      RAISE EXCEPTION '该名称为管理员账号，请切换到「老师管理员」登录';
+
+  IF p_mode = 'leader_register' THEN
+    IF FOUND THEN
+      IF v_user.role = 'admin' THEN
+        RAISE EXCEPTION '该名称为系统保留账号，请换一个小组名称';
+      END IF;
+      RAISE EXCEPTION '「%」已被创建，请切换到「已有小组登录」', v_user.username;
     END IF;
-    IF v_user.password_hash <> crypt(v_pwd, v_user.password_hash) THEN
-      RAISE EXCEPTION '该组名已存在，密码错误，请核对你们组的密码';
-    END IF;
-    v_user_id := v_user.id;
-    v_final_name := v_user.username;
-  ELSE
+
     SELECT COUNT(*) INTO v_leader_count FROM public.users WHERE role = 'leader';
     IF v_leader_count >= 100 THEN
       RAISE EXCEPTION '已达到应用最大组别上限（共 100 组），无法继续创建新组';
     END IF;
+
     INSERT INTO public.users (username, password_hash, role, created_at)
     VALUES (v_name, crypt(v_pwd, gen_salt('bf')), 'leader', v_now)
     RETURNING id INTO v_user_id;
     v_final_name := v_name;
+  ELSE
+    -- leader_login（默认）：只允许已有小组登录，输错组名直接拦截
+    IF NOT FOUND THEN
+      RAISE EXCEPTION '未找到「%」小组，请检查组名是否输错；首次参加请切换到「创建新小组」', v_name;
+    END IF;
+    IF v_user.role = 'admin' THEN
+      RAISE EXCEPTION '该名称为管理员账号，请切换到「老师管理员」登录';
+    END IF;
+    IF v_user.password_hash <> crypt(v_pwd, v_user.password_hash) THEN
+      RAISE EXCEPTION '密码错误，请核对你们组的密码';
+    END IF;
+    v_user_id := v_user.id;
+    v_final_name := v_user.username;
   END IF;
 
   -- 确保该组长在当前活跃课程中已有小组

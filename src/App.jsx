@@ -53,8 +53,9 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [authReady, setAuthReady] = useState(false);
 
-  // Login form: 'leader' | 'admin'
+  // Login form: 'leader' | 'admin', plus leader sub-action: 'login' | 'register'
   const [loginMode, setLoginMode] = useState('leader');
+  const [leaderAction, setLeaderAction] = useState('login'); // 'login' | 'register'
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
@@ -207,10 +208,16 @@ export default function App() {
     setLoginError('');
     setLoggingIn(true);
     try {
+      const apiMode =
+        loginMode === 'admin'
+          ? 'admin'
+          : leaderAction === 'register'
+          ? 'leader_register'
+          : 'leader_login';
       const res = await login({
         username: username.trim(),
         password,
-        mode: loginMode,
+        mode: apiMode,
       });
       setToken(res.token);
       setUser(res.user);
@@ -427,7 +434,7 @@ export default function App() {
                   : 'text-[#6E6054] hover:text-[#2D2622]'
               }`}
             >
-              🙋 组长登录
+              🙋 组长入口
             </button>
             <button
               type="button"
@@ -446,10 +453,43 @@ export default function App() {
             </button>
           </div>
 
+          {loginMode === 'leader' && (
+            <div className="flex items-center justify-center gap-6 border-b border-[#F2EAE0] pb-2.5 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => {
+                  setLeaderAction('login');
+                  setLoginError('');
+                }}
+                className={`pb-1 transition border-b-2 ${
+                  leaderAction === 'login'
+                    ? 'text-[#FF7849] border-[#FF7849]'
+                    : 'text-[#96887B] border-transparent hover:text-[#5C5046]'
+                }`}
+              >
+                已有小组登录
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLeaderAction('register');
+                  setLoginError('');
+                }}
+                className={`pb-1 transition border-b-2 ${
+                  leaderAction === 'register'
+                    ? 'text-[#FF7849] border-[#FF7849]'
+                    : 'text-[#96887B] border-transparent hover:text-[#5C5046]'
+                }`}
+              >
+                创建新小组
+              </button>
+            </div>
+          )}
+
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-[#5C5046] mb-1.5">
-                {loginMode === 'admin' ? '管理员账号' : '小组名称（即本组账号）'}
+                {loginMode === 'admin' ? '管理员账号' : '小组名称'}
               </label>
               <input
                 type="text"
@@ -457,7 +497,13 @@ export default function App() {
                 maxLength={30}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder={loginMode === 'admin' ? 'admin' : '给你们组起个响亮的名字'}
+                placeholder={
+                  loginMode === 'admin'
+                    ? 'admin'
+                    : leaderAction === 'register'
+                    ? '给你们组起个响亮的名字'
+                    : '输入已创建的小组名称'
+                }
                 className="w-full px-4 py-2.5 rounded-xl border border-[#E6DAC8] bg-[#FFFDF9] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#FF7849]/30 focus:border-[#FF7849] text-sm"
               />
             </div>
@@ -472,13 +518,19 @@ export default function App() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={
-                  loginMode === 'admin' ? '请输入管理员密码' : '设置或输入本组密码（至少3位）'
+                  loginMode === 'admin'
+                    ? '请输入管理员密码'
+                    : leaderAction === 'register'
+                    ? '设置本组密码（至少3位）'
+                    : '输入本组密码'
                 }
                 className="w-full px-4 py-2.5 rounded-xl border border-[#E6DAC8] bg-[#FFFDF9] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#FF7849]/30 focus:border-[#FF7849] text-sm"
               />
               {loginMode === 'leader' && (
                 <p className="text-[11px] text-[#96887B] mt-1.5 leading-relaxed">
-                  首次输入自动建组并按时间编号，之后凭同一组名和密码登录上传成果
+                  {leaderAction === 'register'
+                    ? '创建后将按时间自动编号，后续 3 天均凭此组名与密码登录'
+                    : '输错组名不会误建新组；首次参加请点上方「创建新小组」'}
                 </p>
               )}
             </div>
@@ -502,7 +554,9 @@ export default function App() {
                 ? '正在进入...'
                 : loginMode === 'admin'
                 ? '进入老师管理台'
-                : '登录 / 创建小组'}
+                : leaderAction === 'register'
+                ? '创建新小组并进入'
+                : '登录进入课堂'}
             </button>
           </form>
         </div>
