@@ -21,13 +21,32 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import {
-  apiFetch,
   getToken,
   setToken,
-  subscribeEvents,
   formatTime,
-  compressImageIfNeeded,
 } from './lib/api';
+import {
+  getMe,
+  login,
+  logout,
+  getNetworkQr,
+  getCourses,
+  createCourse,
+  activateCourse,
+  updateChallenge,
+  joinCourse,
+  getMyChallenges,
+  getPlaza,
+  getLeaderboard,
+  submitArtifact,
+  toggleBest,
+  deleteSubmission,
+  deleteGroup,
+  adjustManualScore,
+  subscribeLive,
+  exportSingleCourseCsv,
+  exportMultiDayScoresCsv,
+} from './lib/backend';
 import { playCelebrationSound } from './lib/sound';
 
 export default function App() {
@@ -86,7 +105,7 @@ export default function App() {
       setAuthReady(true);
       return;
     }
-    apiFetch('/api/auth/me')
+    getMe()
       .then((res) => setUser(res.user || null))
       .catch(() => setToken(''))
       .finally(() => setAuthReady(true));
@@ -95,7 +114,7 @@ export default function App() {
   const loadData = useCallback(
     async (courseIdOverride = selectedCourseId) => {
       try {
-        const [crs, net] = await Promise.all([apiFetch('/api/courses'), apiFetch('/api/network')]);
+        const [crs, net] = await Promise.all([getCourses(), getNetworkQr()]);
         setCourses(crs.courses || []);
         setNetwork(net);
 
@@ -103,9 +122,9 @@ export default function App() {
         setSelectedCourseId(targetId);
 
         const [myRes, plazaRes, rankRes] = await Promise.all([
-          apiFetch(`/api/my-challenges?courseId=${targetId}`),
-          apiFetch(`/api/plaza?courseId=${targetId}`),
-          apiFetch(`/api/leaderboard?courseId=${targetId}`),
+          getMyChallenges(targetId),
+          getPlaza(targetId),
+          getLeaderboard(targetId),
         ]);
 
         setMyData(myRes);
@@ -135,7 +154,7 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    const unsub = subscribeEvents({
+    const unsub = subscribeLive({
       onStateChanged: () => loadData(),
       onCelebration: (ev) => {
         setToast(ev);
@@ -188,14 +207,10 @@ export default function App() {
     setLoginError('');
     setLoggingIn(true);
     try {
-      const res = await apiFetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: username.trim(),
-          password,
-          mode: loginMode,
-        }),
+      const res = await login({
+        username: username.trim(),
+        password,
+        mode: loginMode,
       });
       setToken(res.token);
       setUser(res.user);
@@ -209,10 +224,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
-    } catch (_) {}
-    setToken('');
+    await logout();
     setUser(null);
     setMyData(null);
     setPlazaData(null);
@@ -225,11 +237,7 @@ export default function App() {
     setJoinError('');
     setJoiningCourse(true);
     try {
-      await apiFetch('/api/groups', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ courseId: myData.course.id, name: user.username }),
-      });
+      await joinCourse(myData.course.id, user.username);
       await loadData();
     } catch (err) {
       setJoinError(err.message);
@@ -254,19 +262,15 @@ export default function App() {
 
     setSubmitting(true);
     try {
-      const fd = new FormData();
-      fd.append('challengeId', String(currentChallenge.id));
-      fd.append('groupId', String(myGroup.id));
-      fd.append('type', artifactType);
-      fd.append('note', note.trim());
-      if (artifactType === 'link') {
-        fd.append('contentUrl', linkUrl.trim());
-      } else {
-        const finalFile = artifactType === 'image' ? await compressImageIfNeeded(file) : file;
-        fd.append('file', finalFile);
-      }
-
-      await apiFetch('/api/submissions', { method: 'POST', body: fd });
+      await submitArtifact({
+        courseId: myData.course.id,
+        challengeId: currentChallenge.id,
+        groupId: myGroup.id,
+        type: artifactType,
+        file,
+        linkUrl: linkUrl.trim(),
+        note: note.trim(),
+      });
       setShowSubmit(false);
       setFile(null);
       if (filePreview) URL.revokeObjectURL(filePreview);
@@ -284,11 +288,7 @@ export default function App() {
   const handleToggleChallenge = async (ch) => {
     const nextStatus = ch.status === 'open' ? 'closed' : 'open';
     try {
-      await apiFetch(`/api/challenges/${ch.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
-      });
+      await updateChallenge(ch.id, { status: nextStatus });
       await loadData();
     } catch (err) {
       alert(err.message);
@@ -299,11 +299,7 @@ export default function App() {
     e.preventDefault();
     if (!editingChallenge) return;
     try {
-      await apiFetch(`/api/challenges/${editingChallenge.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: editingChallenge.title }),
-      });
+      await updateChallenge(editingChallenge.id, { title: editingChallenge.title });
       setEditingChallenge(null);
       await loadData();
     } catch (err) {
@@ -313,7 +309,7 @@ export default function App() {
 
   const handleToggleBest = async (submissionId) => {
     try {
-      await apiFetch(`/api/submissions/${submissionId}/toggle-best`, { method: 'POST' });
+      await toggleBest(submissionId);
       await loadData();
     } catch (err) {
       alert(err.message);
@@ -323,7 +319,7 @@ export default function App() {
   const handleDeleteSubmission = async (submissionId) => {
     if (!confirm('确认删除该提交记录？')) return;
     try {
-      await apiFetch(`/api/submissions/${submissionId}`, { method: 'DELETE' });
+      await deleteSubmission(submissionId);
       setPreviewSub(null);
       await loadData();
     } catch (err) {
@@ -333,15 +329,11 @@ export default function App() {
 
   const handleQuickScore = async (groupId, points) => {
     try {
-      await apiFetch('/api/scores/manual', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          courseId: rankData.course.id,
-          groupId,
-          points,
-          reason: points > 0 ? '老师奖励加分' : '老师扣分调整',
-        }),
+      await adjustManualScore({
+        courseId: rankData.course.id,
+        groupId,
+        points,
+        reason: points > 0 ? '老师奖励加分' : '老师扣分调整',
       });
       await loadData();
     } catch (err) {
@@ -352,7 +344,7 @@ export default function App() {
   const handleDeleteGroup = async (g) => {
     if (!confirm(`确认删除「#${g.group_number} ${g.name}」？`)) return;
     try {
-      await apiFetch(`/api/groups/${g.id}`, { method: 'DELETE' });
+      await deleteGroup(g.id);
       await loadData();
     } catch (err) {
       alert(err.message);
@@ -363,13 +355,9 @@ export default function App() {
     e.preventDefault();
     if (!newCourseTitle.trim()) return;
     try {
-      const res = await apiFetch('/api/courses', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: newCourseTitle.trim(),
-          challenges: newChallengeTitles.map((t, i) => ({ title: t.trim() || `挑战 ${i + 1}` })),
-        }),
+      const res = await createCourse({
+        title: newCourseTitle.trim(),
+        challenges: newChallengeTitles.map((t, i) => ({ title: t.trim() || `挑战 ${i + 1}` })),
       });
       setShowNewCourse(false);
       setNewCourseTitle('');
@@ -382,27 +370,21 @@ export default function App() {
 
   const handleActivateCourse = async (courseId) => {
     try {
-      await apiFetch(`/api/courses/${courseId}/activate`, { method: 'POST' });
+      await activateCourse(courseId);
       await loadData(courseId);
     } catch (err) {
       alert(err.message);
     }
   };
 
-  const handleExportCsv = async () => {
+  const handleExportCsv = () => {
     if (!rankData) return;
+    exportSingleCourseCsv(rankData.course.title, rankData.groups);
+  };
+
+  const handleExportMultiDayCsv = async () => {
     try {
-      const res = await fetch(`/api/courses/${rankData.course.id}/export`, {
-        headers: { Authorization: `Bearer ${getToken()}` },
-      });
-      if (!res.ok) throw new Error('导出失败');
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${rankData.course.title}-排行榜.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await exportMultiDayScoresCsv();
     } catch (err) {
       alert(err.message);
     }
@@ -1214,13 +1196,22 @@ export default function App() {
               </div>
 
               {isAdmin && (
-                <button
-                  onClick={handleExportCsv}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white border border-[#E6DAC8] hover:bg-[#FFFBF4] text-xs font-bold text-[#5C5046] transition"
-                >
-                  <Download className="w-3.5 h-3.5 text-[#FF7849]" />
-                  导出 CSV
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleExportCsv}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white border border-[#E6DAC8] hover:bg-[#FFFBF4] text-xs font-bold text-[#5C5046] transition"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#FF7849]" />
+                    导出本课 CSV
+                  </button>
+                  <button
+                    onClick={handleExportMultiDayCsv}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#FFF3CC] hover:bg-[#FFE8A3] text-xs font-bold text-[#8A5D00] transition"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    导出多日分挑战总表
+                  </button>
+                </div>
               )}
             </div>
 

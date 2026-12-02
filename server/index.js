@@ -736,6 +736,31 @@ app.post('/api/scores/manual', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
+app.get('/api/export-all-scores', requireAdmin, (_req, res) => {
+  const courses = db.prepare('SELECT id, title, created_at FROM courses ORDER BY created_at ASC').all();
+  const rows = db
+    .prepare(
+      `SELECT
+        u.id AS user_id,
+        u.username AS group_name,
+        g.course_id,
+        g.group_number,
+        COALESCE(SUM(CASE WHEN ch.seq = 1 THEN sl.points ELSE 0 END), 0) AS ch1_score,
+        COALESCE(SUM(CASE WHEN ch.seq = 2 THEN sl.points ELSE 0 END), 0) AS ch2_score,
+        COALESCE(SUM(CASE WHEN ch.seq = 3 THEN sl.points ELSE 0 END), 0) AS ch3_score,
+        COALESCE(SUM(CASE WHEN sl.challenge_id IS NULL THEN sl.points ELSE 0 END), 0) AS manual_score,
+        COALESCE(SUM(sl.points), 0) AS course_total
+      FROM users u
+      JOIN groups g ON g.owner_user_id = u.id
+      LEFT JOIN score_logs sl ON sl.group_id = g.id AND sl.course_id = g.course_id
+      LEFT JOIN challenges ch ON ch.id = sl.challenge_id
+      WHERE u.role = 'leader'
+      GROUP BY u.id, u.username, g.course_id, g.group_number`
+    )
+    .all();
+  res.json({ courses, rows });
+});
+
 app.get('/api/courses/:id/export', requireAdmin, (req, res) => {
   const courseId = Number(req.params.id);
   const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
