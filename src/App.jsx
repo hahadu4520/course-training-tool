@@ -476,11 +476,11 @@ export default function App() {
                 }
                 className="w-full px-4 py-2.5 rounded-xl border border-[#E6DAC8] bg-[#FFFDF9] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#FF7849]/30 focus:border-[#FF7849] text-sm"
               />
-              <p className="text-[11px] text-[#96887B] mt-1.5 leading-relaxed">
-                {loginMode === 'admin'
-                  ? '默认账号：admin / 密码：admin123'
-                  : '首次输入自动建组并按时间编号，之后凭同一组名和密码登录上传成果'}
-              </p>
+              {loginMode === 'leader' && (
+                <p className="text-[11px] text-[#96887B] mt-1.5 leading-relaxed">
+                  首次输入自动建组并按时间编号，之后凭同一组名和密码登录上传成果
+                </p>
+              )}
             </div>
 
             {loginError && (
@@ -637,9 +637,9 @@ export default function App() {
 
       {/* Scoring rule tip card on desktop sidebar */}
       <div className="hidden lg:block rounded-2xl bg-[#FFF7E0] border border-[#F5E4B3] p-4 space-y-1.5">
-        <div className="text-xs font-bold text-[#8A5D00]">🎯 加分小贴士</div>
+        <div className="text-xs font-bold text-[#8A5D00]">🎯 计分规则</div>
         <p className="text-xs text-[#7D6329] leading-relaxed">
-          每轮挑战<strong>第 1 个提交</strong>自动 <span className="font-bold text-[#D96B00]">+5 分</span>；现场评为<strong>最佳产物</strong>额外 <span className="font-bold text-[#D93664]">+10 分</span>。
+          提交作品基础 <span className="font-bold text-[#1D8A56]">+10 分</span>；每轮<strong>第 1 个提交</strong>额外 <span className="font-bold text-[#D96B00]">+5 分</span>；现场评为<strong>最佳产物</strong>额外 <span className="font-bold text-[#D93664]">+10 分</span>。
         </p>
       </div>
     </aside>
@@ -1027,7 +1027,7 @@ export default function App() {
                           上传本组在「{currentChallenge?.title}」的成果
                         </p>
                         <p className="text-xs text-[#8C7E72] mt-1">
-                          支持图片、视频或网页工具链接，第 1 个提交自动 +5 分
+                          支持图片、视频或网页工具链接，提交即得 +10 分，第 1 个提交再加 +5 分
                         </p>
                       </div>
                       <button

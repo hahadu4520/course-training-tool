@@ -600,6 +600,13 @@ app.post('/api/submissions', requireAuth, upload.single('file'), (req, res) => {
           .run(challenge.course_id, challengeId, groupId, type, contentUrl, note, isFirst, now, now);
         submissionId = Number(info.lastInsertRowid);
 
+        // Base submission score: +10 points for submitting a challenge artifact
+        db.prepare(
+          `INSERT INTO score_logs
+            (course_id, group_id, challenge_id, submission_id, type, points, reason, created_at)
+           VALUES (?, ?, ?, ?, 'BASE_SUBMIT', 10, ?, ?)`
+        ).run(challenge.course_id, groupId, challengeId, submissionId, `挑战 ${challenge.seq} 提交作品`, now);
+
         if (isFirst === 1) {
           isFirstAwarded = true;
           const reason = `挑战 ${challenge.seq} 首个提交`;

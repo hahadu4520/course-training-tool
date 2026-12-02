@@ -77,11 +77,16 @@ CREATE TABLE IF NOT EXISTS public.score_logs (
   group_id BIGINT NOT NULL REFERENCES public.groups(id) ON DELETE CASCADE,
   challenge_id BIGINT REFERENCES public.challenges(id) ON DELETE SET NULL,
   submission_id BIGINT REFERENCES public.submissions(id) ON DELETE CASCADE,
-  type TEXT NOT NULL CHECK (type IN ('FIRST_SUBMIT', 'BEST_WORK', 'MANUAL')),
+  type TEXT NOT NULL CHECK (type IN ('BASE_SUBMIT', 'FIRST_SUBMIT', 'BEST_WORK', 'MANUAL')),
   points INT NOT NULL,
   reason TEXT NOT NULL,
   created_at BIGINT NOT NULL
 );
+
+-- 若已执行过旧版 schema.sql，自动升级 score_logs.type 约束以支持 BASE_SUBMIT
+ALTER TABLE public.score_logs DROP CONSTRAINT IF EXISTS score_logs_type_check;
+ALTER TABLE public.score_logs
+  ADD CONSTRAINT score_logs_type_check CHECK (type IN ('BASE_SUBMIT', 'FIRST_SUBMIT', 'BEST_WORK', 'MANUAL'));
 
 CREATE INDEX IF NOT EXISTS idx_groups_course ON public.groups(course_id, group_number);
 CREATE INDEX IF NOT EXISTS idx_submissions_challenge ON public.submissions(challenge_id, submitted_at);
@@ -700,6 +705,10 @@ BEGIN
     INSERT INTO public.submissions (course_id, challenge_id, group_id, type, content_url, note, is_first, is_best, submitted_at, updated_at)
     VALUES (v_ch.course_id, p_challenge_id, p_group_id, p_type, trim(p_content_url), trim(COALESCE(p_note, '')), v_is_first, FALSE, v_now, v_now)
     RETURNING id INTO v_sub_id;
+
+    -- 提交作品基础分：每个挑战提交即 +10 分（重新更新不重复加分）
+    INSERT INTO public.score_logs (course_id, group_id, challenge_id, submission_id, type, points, reason, created_at)
+    VALUES (v_ch.course_id, p_group_id, p_challenge_id, v_sub_id, 'BASE_SUBMIT', 10, '挑战 ' || v_ch.seq || ' 提交作品', v_now);
 
     IF v_is_first THEN
       INSERT INTO public.score_logs (course_id, group_id, challenge_id, submission_id, type, points, reason, created_at)
