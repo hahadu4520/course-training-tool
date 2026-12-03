@@ -8,19 +8,43 @@ import {
   compressImageIfNeeded,
 } from './api';
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_ANON_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
 export const isCloudMode = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
-const supabase = isCloudMode ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+// On deployed Cloudflare Pages (non-localhost), route Supabase requests through
+// same-origin `/supabase` Pages Function proxy so mainland China phones / WeChat
+// never hit *.supabase.co directly (prevents iOS `TypeError: Load failed`).
+const isLocalDev =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+const EFFECTIVE_SUPABASE_URL =
+  isCloudMode && !isLocalDev && typeof window !== 'undefined'
+    ? `${window.location.origin}/supabase`
+    : SUPABASE_URL;
+
+const supabase = isCloudMode ? createClient(EFFECTIVE_SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+
+function formatFriendlyError(err) {
+  const msg = String(err?.message || err || '请求失败');
+  if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
+    return '网络连接失败，请稍后重试（或切换 4G/5G/Wi-Fi）';
+  }
+  return msg;
+}
 
 async function rpc(name, params = {}) {
-  const { data, error } = await supabase.rpc(name, params);
-  if (error) {
-    throw new Error(error.message || '请求失败');
+  try {
+    const { data, error } = await supabase.rpc(name, params);
+    if (error) {
+      throw new Error(formatFriendlyError(error));
+    }
+    return data;
+  } catch (err) {
+    throw new Error(formatFriendlyError(err));
   }
-  return data;
 }
 
 function getStoragePathFromPublicUrl(url) {
@@ -283,25 +307,40 @@ export async function adjustManualScore({ courseId, groupId, points, reason }) {
 
 export function subscribeLive({ onStateChanged, onCelebration }) {
   if (isCloudMode) {
-    const channel = supabase
-      .channel('training-live')
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'realtime_signals' },
-        (payload) => {
-          const row = payload.new;
-          if (!row) return;
-          if (row.event_type === 'state_changed') {
-            onStateChanged?.(row.payload || {});
-          } else if (row.event_type === 'celebration') {
-            onCelebration?.(row.payload || {});
+    // Poll every 8s as a reliable fallback when WebSockets are blocked on mobile/WeChat
+    const pollTimer = setInterval(() => {
+      onStateChanged?.({ reason: 'poll' });
+    }, 8000);
+
+    // Also try Supabase Realtime when direct WS is reachable
+    let channel = null;
+    try {
+      const rtClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+      channel = rtClient
+        .channel('training-live')
+        .on(
+          'postgres_changes',
+          { event: 'INSERT', schema: 'public', table: 'realtime_signals' },
+          (payload) => {
+            const row = payload.new;
+            if (!row) return;
+            if (row.event_type === 'state_changed') {
+              onStateChanged?.(row.payload || {});
+            } else if (row.event_type === 'celebration') {
+              onCelebration?.(row.payload || {});
+            }
           }
-        }
-      )
-      .subscribe();
+        )
+        .subscribe();
+    } catch (_) {}
 
     return () => {
-      supabase.removeChannel(channel);
+      clearInterval(pollTimer);
+      if (channel) {
+        try {
+          channel.unsubscribe();
+        } catch (_) {}
+      }
     };
   }
   return subscribeLocalEvents({ onStateChanged, onCelebration });
