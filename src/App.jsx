@@ -26,6 +26,7 @@ import {
   formatTime,
 } from './lib/api';
 import {
+  getTeacherInfo,
   getMe,
   login,
   logout,
@@ -53,13 +54,22 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [authReady, setAuthReady] = useState(false);
 
-  // Login form: 'leader' | 'admin', plus leader sub-action: 'login' | 'register'
+  // Login form: 'leader' | 'admin', plus sub-actions: 'login' | 'register'
   const [loginMode, setLoginMode] = useState('leader');
   const [leaderAction, setLeaderAction] = useState('login'); // 'login' | 'register'
+  const [adminAction, setAdminAction] = useState('login'); // 'login' | 'register'
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+
+  // Scoped teacher classroom from URL (?t=<teacherId>)
+  const urlTeacherId = useMemo(() => {
+    const raw = new URLSearchParams(window.location.search).get('t');
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  }, []);
+  const [teacherInfo, setTeacherInfo] = useState(null);
 
   // Course & Network
   const [courses, setCourses] = useState([]);
@@ -107,15 +117,37 @@ export default function App() {
       return;
     }
     getMe()
-      .then((res) => setUser(res.user || null))
+      .then((res) => {
+        const me = res.user || null;
+        // If a leader scanned a different teacher's QR (?t=<id>), switch to that classroom's login
+        if (
+          me &&
+          me.role === 'leader' &&
+          urlTeacherId &&
+          me.teacherId &&
+          Number(me.teacherId) !== Number(urlTeacherId)
+        ) {
+          setToken('');
+          setUser(null);
+        } else {
+          setUser(me);
+        }
+      })
       .catch(() => setToken(''))
       .finally(() => setAuthReady(true));
-  }, []);
+  }, [urlTeacherId]);
+
+  useEffect(() => {
+    if (user) return;
+    getTeacherInfo(urlTeacherId)
+      .then((info) => setTeacherInfo(info || null))
+      .catch(() => setTeacherInfo(null));
+  }, [user, urlTeacherId]);
 
   const loadData = useCallback(
     async (courseIdOverride = selectedCourseId) => {
       try {
-        const [crs, net] = await Promise.all([getCourses(), getNetworkQr()]);
+        const [crs, net] = await Promise.all([getCourses(), getNetworkQr(user?.teacherId)]);
         setCourses(crs.courses || []);
         setNetwork(net);
 
@@ -145,7 +177,7 @@ export default function App() {
         console.error(err);
       }
     },
-    [selectedCourseId]
+    [selectedCourseId, user?.teacherId]
   );
 
   useEffect(() => {
@@ -156,8 +188,16 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     const unsub = subscribeLive({
-      onStateChanged: () => loadData(),
+      onStateChanged: (ev) => {
+        if (ev?.teacherId && user?.teacherId && Number(ev.teacherId) !== Number(user.teacherId)) {
+          return;
+        }
+        loadData();
+      },
       onCelebration: (ev) => {
+        if (ev?.teacherId && user?.teacherId && Number(ev.teacherId) !== Number(user.teacherId)) {
+          return;
+        }
         setToast(ev);
         playCelebrationSound(ev.type);
         clearTimeout(toastTimerRef.current);
@@ -210,7 +250,9 @@ export default function App() {
     try {
       const apiMode =
         loginMode === 'admin'
-          ? 'admin'
+          ? adminAction === 'register'
+            ? 'admin_register'
+            : 'admin'
           : leaderAction === 'register'
           ? 'leader_register'
           : 'leader_login';
@@ -218,6 +260,7 @@ export default function App() {
         username: username.trim(),
         password,
         mode: apiMode,
+        teacherId: loginMode === 'leader' ? urlTeacherId || teacherInfo?.teacherId || null : null,
       });
       setToken(res.token);
       setUser(res.user);
@@ -441,7 +484,7 @@ export default function App() {
               onClick={() => {
                 setLoginMode('admin');
                 setLoginError('');
-                if (!username) setUsername('admin');
+                if (adminAction === 'login' && !username) setUsername('admin');
               }}
               className={`py-2 text-sm font-semibold rounded-xl transition ${
                 loginMode === 'admin'
@@ -453,7 +496,14 @@ export default function App() {
             </button>
           </div>
 
-          {loginMode === 'leader' && (
+          {loginMode === 'leader' && teacherInfo?.teacherName && (
+            <div className="text-center text-xs bg-[#FFF6EC] border border-[#F3DFC8] text-[#7A5B3E] rounded-xl px-3 py-2">
+              当前教室：<span className="font-bold text-[#2D2622]">{teacherInfo.teacherName}</span>
+              {teacherInfo.courseTitle ? ` · ${teacherInfo.courseTitle}` : ''}
+            </div>
+          )}
+
+          {loginMode === 'leader' ? (
             <div className="flex items-center justify-center gap-6 border-b border-[#F2EAE0] pb-2.5 text-xs font-bold">
               <button
                 type="button"
@@ -484,12 +534,45 @@ export default function App() {
                 创建新小组
               </button>
             </div>
+          ) : (
+            <div className="flex items-center justify-center gap-6 border-b border-[#F2EAE0] pb-2.5 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminAction('login');
+                  setLoginError('');
+                  if (!username) setUsername('admin');
+                }}
+                className={`pb-1 transition border-b-2 ${
+                  adminAction === 'login'
+                    ? 'text-[#2BB673] border-[#2BB673]'
+                    : 'text-[#96887B] border-transparent hover:text-[#5C5046]'
+                }`}
+              >
+                老师登录
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminAction('register');
+                  setLoginError('');
+                  if (username === 'admin') setUsername('');
+                }}
+                className={`pb-1 transition border-b-2 ${
+                  adminAction === 'register'
+                    ? 'text-[#2BB673] border-[#2BB673]'
+                    : 'text-[#96887B] border-transparent hover:text-[#5C5046]'
+                }`}
+              >
+                注册老师账号
+              </button>
+            </div>
           )}
 
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-[#5C5046] mb-1.5">
-                {loginMode === 'admin' ? '管理员账号' : '小组名称'}
+                {loginMode === 'admin' ? '老师账号' : '小组名称'}
               </label>
               <input
                 type="text"
@@ -499,7 +582,9 @@ export default function App() {
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder={
                   loginMode === 'admin'
-                    ? 'admin'
+                    ? adminAction === 'register'
+                      ? '设置老师账号（如 张老师）'
+                      : '输入老师账号（默认 admin）'
                     : leaderAction === 'register'
                     ? '给你们组起个响亮的名字'
                     : '输入已创建的小组名称'
@@ -510,7 +595,7 @@ export default function App() {
 
             <div>
               <label className="block text-xs font-semibold text-[#5C5046] mb-1.5">
-                {loginMode === 'admin' ? '管理员密码' : '小组密码'}
+                {loginMode === 'admin' ? '老师密码' : '小组密码'}
               </label>
               <input
                 type="password"
@@ -519,18 +604,26 @@ export default function App() {
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={
                   loginMode === 'admin'
-                    ? '请输入管理员密码'
+                    ? adminAction === 'register'
+                      ? '设置登录密码（至少4位）'
+                      : '请输入老师密码'
                     : leaderAction === 'register'
                     ? '设置本组密码（至少3位）'
                     : '输入本组密码'
                 }
                 className="w-full px-4 py-2.5 rounded-xl border border-[#E6DAC8] bg-[#FFFDF9] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#FF7849]/30 focus:border-[#FF7849] text-sm"
               />
-              {loginMode === 'leader' && (
+              {loginMode === 'leader' ? (
                 <p className="text-[11px] text-[#96887B] mt-1.5 leading-relaxed">
                   {leaderAction === 'register'
                     ? '创建后将按时间自动编号，后续 3 天均凭此组名与密码登录'
                     : '输错组名不会误建新组；首次参加请点上方「创建新小组」'}
+                </p>
+              ) : (
+                <p className="text-[11px] text-[#96887B] mt-1.5 leading-relaxed">
+                  {adminAction === 'register'
+                    ? '注册后将自动开通独立教室与专属扫码链接，与其他老师数据完全隔离'
+                    : '使用你注册的老师账号登录管理自己的课程与小组'}
                 </p>
               )}
             </div>
@@ -553,7 +646,9 @@ export default function App() {
               {loggingIn
                 ? '正在进入...'
                 : loginMode === 'admin'
-                ? '进入老师管理台'
+                ? adminAction === 'register'
+                  ? '注册老师账号并开通教室'
+                  : '进入老师管理台'
                 : leaderAction === 'register'
                 ? '创建新小组并进入'
                 : '登录进入课堂'}
@@ -1469,7 +1564,12 @@ export default function App() {
               <X className="w-5 h-5" />
             </button>
             <h3 className="text-lg font-bold text-[#2D2622] mb-1">📱 组长扫码进入</h3>
-            <p className="text-xs text-[#8C7E72] mb-4">{myData.course.title}</p>
+            <p className="text-xs text-[#8C7E72] mb-1">{myData.course.title}</p>
+            {isAdmin && (
+              <p className="text-[11px] text-[#2BB673] font-medium mb-3">
+                专属教室（{user.username}），扫码自动进入你的独立课堂
+              </p>
+            )}
             <img
               src={network.qrDataUrl}
               alt="扫码进入"

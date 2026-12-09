@@ -19,6 +19,8 @@ const {
   createSession,
   getUserByToken,
   createCourse,
+  getDefaultTeacherId,
+  getTeacherInfo,
   getActiveCourseId,
   getTotalGroupCount,
   getLeaderboard,
@@ -125,21 +127,75 @@ function getEffectiveBaseUrl() {
 }
 
 // --- Auth Endpoints ---
+app.get('/api/teacher-info', (req, res) => {
+  const tid = req.query.teacherId ? Number(req.query.teacherId) : null;
+  const info = getTeacherInfo(Number.isFinite(tid) && tid > 0 ? tid : null);
+  res.json(info || { teacherId: null, teacherName: '', courseTitle: '' });
+});
+
 app.get('/api/auth/me', (req, res) => {
   res.json({ user: req.user || null });
 });
 
 app.post('/api/auth/login', (req, res) => {
   try {
-    const { username = '', password = '', mode = 'leader' } = req.body || {};
+    const { username = '', password = '', mode = 'leader_login', teacherId = null } = req.body || {};
     const cleanName = String(username).trim();
     const cleanPwd = String(password || '');
 
     if (!cleanName) {
-      return res.status(400).json({ error: mode === 'admin' ? '请输入管理员账号' : '请输入小组名称' });
+      return res.status(400).json({
+        error: mode === 'admin' || mode === 'admin_register' ? '请输入老师账号' : '请输入小组名称',
+      });
     }
     if (!cleanPwd) {
       return res.status(400).json({ error: '请输入密码' });
+    }
+
+    if (mode === 'admin_register') {
+      if (cleanName.length > 30) {
+        return res.status(400).json({ error: '老师账号最多 30 个字' });
+      }
+      if (cleanPwd.length < 4) {
+        return res.status(400).json({ error: '老师密码至少需要 4 位' });
+      }
+      const created = runInTransaction(() => {
+        const dup = db
+          .prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND role = 'admin'")
+          .get(cleanName);
+        if (dup) {
+          throw Object.assign(new Error(`老师账号「${cleanName}」已存在，请直接登录或换一个账号`), {
+            statusCode: 409,
+          });
+        }
+        const now = Date.now();
+        const uInfo = db
+          .prepare('INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)')
+          .run(cleanName, hashPassword(cleanPwd), 'admin', now);
+        const newAdminId = Number(uInfo.lastInsertRowid);
+
+        const cInfo = db
+          .prepare(
+            'INSERT INTO courses (title, description, status, owner_admin_id, created_at) VALUES (?, ?, ?, ?, ?)'
+          )
+          .run('Day 1：实战培训课', '', 'active', newAdminId, now);
+        const cid = Number(cInfo.lastInsertRowid);
+
+        const insCh = db.prepare(
+          'INSERT INTO challenges (course_id, seq, title, description, status) VALUES (?, ?, ?, ?, ?)'
+        );
+        insCh.run(cid, 1, '挑战 1', '', 'pending');
+        insCh.run(cid, 2, '挑战 2', '', 'pending');
+        insCh.run(cid, 3, '挑战 3', '', 'pending');
+
+        db.prepare('UPDATE users SET active_course_id = ? WHERE id = ?').run(cid, newAdminId);
+        const token = createSession(newAdminId);
+        return {
+          token,
+          user: { id: newAdminId, username: cleanName, role: 'admin', teacherId: newAdminId },
+        };
+      });
+      return res.json(created);
     }
 
     if (mode === 'admin') {
@@ -147,9 +203,8 @@ app.post('/api/auth/login', (req, res) => {
         .prepare("SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND role = 'admin'")
         .get(cleanName);
       if (!admin || !verifyPassword(cleanPwd, admin.password_hash)) {
-        return res.status(401).json({ error: '管理员账号或密码错误' });
+        return res.status(401).json({ error: '老师账号或密码错误' });
       }
-      // Upgrade legacy hash to salted scrypt on successful login
       if (!admin.password_hash.startsWith('scrypt:')) {
         db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
           hashPassword(cleanPwd),
@@ -159,65 +214,69 @@ app.post('/api/auth/login', (req, res) => {
       const token = createSession(admin.id);
       return res.json({
         token,
-        user: { id: admin.id, username: admin.username, role: admin.role },
+        user: { id: admin.id, username: admin.username, role: admin.role, teacherId: admin.id },
       });
     }
 
-    // Group leader login/register with Group Name + Password
+    // Group leader login/register with Group Name + Password (strictly scoped to teacherId)
     if (cleanName.length > 30) {
       return res.status(400).json({ error: '小组名称最多 30 个字' });
     }
     if (cleanPwd.length < 3) {
-      return res.status(400).json({ error: '请设置至少 3 位密码，避免与其他组混淆' });
+      return res.status(400).json({ error: '密码至少需要 3 位' });
     }
 
+    const parsedTid = teacherId ? Number(teacherId) : getDefaultTeacherId();
+    const targetTeacher = db
+      .prepare("SELECT id FROM users WHERE id = ? AND role = 'admin'")
+      .get(parsedTid);
+    if (!targetTeacher) {
+      return res.status(404).json({ error: '对应的老师教室不存在，请重新扫描老师二维码' });
+    }
+    const tid = Number(targetTeacher.id);
+
     const result = runInTransaction(() => {
-      const activeCourseId = getActiveCourseId();
+      const activeCourseId = getActiveCourseId(tid);
+      if (!activeCourseId) {
+        throw Object.assign(new Error('该老师尚未创建课程'), { statusCode: 400 });
+      }
+
       const existing = db
-        .prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?)')
-        .get(cleanName);
+        .prepare(
+          "SELECT * FROM users WHERE role = 'leader' AND teacher_id = ? AND LOWER(username) = LOWER(?)"
+        )
+        .get(tid, cleanName);
 
       let userId;
       let finalUsername;
 
       if (mode === 'leader_register') {
         if (existing) {
-          if (existing.role === 'admin') {
-            throw Object.assign(new Error('该名称为系统保留账号，请换一个小组名称'), {
-              statusCode: 403,
-            });
-          }
           throw Object.assign(
             new Error(`「${existing.username}」已被创建，请切换到「已有小组登录」`),
             { statusCode: 409 }
           );
         }
-        const leaderCount = Number(
-          db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'leader'").get().cnt
-        );
+        const leaderCount = getTotalGroupCount(tid);
         if (leaderCount >= MAX_TOTAL_GROUPS) {
           throw Object.assign(
-            new Error(`已达到应用最大组别上限（共 ${MAX_TOTAL_GROUPS} 组），无法继续创建新组`),
+            new Error(`当前教室已达到最大组别上限（共 ${MAX_TOTAL_GROUPS} 组），无法继续创建新组`),
             { statusCode: 400 }
           );
         }
         const info = db
-          .prepare('INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)')
-          .run(cleanName, hashPassword(cleanPwd), 'leader', Date.now());
+          .prepare(
+            'INSERT INTO users (username, password_hash, role, teacher_id, created_at) VALUES (?, ?, ?, ?, ?)'
+          )
+          .run(cleanName, hashPassword(cleanPwd), 'leader', tid, Date.now());
         userId = Number(info.lastInsertRowid);
         finalUsername = cleanName;
       } else {
-        // leader_login: only allow existing group leaders
         if (!existing) {
           throw Object.assign(
             new Error(`未找到「${cleanName}」小组，请检查组名是否输错；首次参加请切换到「创建新小组」`),
             { statusCode: 404 }
           );
-        }
-        if (existing.role === 'admin') {
-          throw Object.assign(new Error('该名称为管理员账号，请切换到「老师管理员」登录'), {
-            statusCode: 403,
-          });
         }
         if (existing.password_hash && !verifyPassword(cleanPwd, existing.password_hash)) {
           throw Object.assign(new Error('密码错误，请核对你们组的密码'), {
@@ -240,12 +299,6 @@ app.post('/api/auth/login', (req, res) => {
 
       let createdNewGroup = false;
       if (!group) {
-        if (getTotalGroupCount() >= MAX_TOTAL_GROUPS) {
-          throw Object.assign(
-            new Error(`已达到应用最大组别上限（共 ${MAX_TOTAL_GROUPS} 组），无法在本节课创建新组`),
-            { statusCode: 400 }
-          );
-        }
         const maxRow = db
           .prepare('SELECT COALESCE(MAX(group_number), 0) AS max_num FROM groups WHERE course_id = ?')
           .get(activeCourseId);
@@ -262,15 +315,20 @@ app.post('/api/auth/login', (req, res) => {
       const token = createSession(userId);
       return {
         token,
-        user: { id: userId, username: finalUsername, role: 'leader' },
+        user: { id: userId, username: finalUsername, role: 'leader', teacherId: tid },
         group,
         createdNewGroup,
         activeCourseId,
+        teacherId: tid,
       };
     });
 
     if (result.createdNewGroup) {
-      broadcast('state_changed', { courseId: result.activeCourseId, reason: 'group_created' });
+      broadcast('state_changed', {
+        teacherId: result.teacherId,
+        courseId: result.activeCourseId,
+        reason: 'group_created',
+      });
     }
 
     return res.json({
@@ -316,12 +374,16 @@ app.get('/api/events', (req, res) => {
   });
 });
 
-// --- Network & Unified Entry QR ---
-app.get('/api/network', async (_req, res) => {
+// --- Network & Teacher-Scoped Entry QR ---
+app.get('/api/network', async (req, res) => {
   try {
     const interfaces = getLocalIPv4Addresses();
     const customBaseUrl = getSetting('custom_base_url', '');
-    const baseUrl = getEffectiveBaseUrl();
+    const rawBaseUrl = getEffectiveBaseUrl();
+    const tid = req.query.teacherId
+      ? Number(req.query.teacherId)
+      : req.user?.teacherId || getDefaultTeacherId();
+    const baseUrl = tid ? `${rawBaseUrl}/?t=${tid}` : rawBaseUrl;
     const qrDataUrl = await QRCode.toDataURL(baseUrl, {
       width: 420,
       margin: 2,
@@ -334,9 +396,12 @@ app.get('/api/network', async (_req, res) => {
 });
 
 // --- Courses ---
-app.get('/api/courses', (_req, res) => {
-  const activeId = getActiveCourseId();
-  const courses = db.prepare('SELECT * FROM courses ORDER BY created_at DESC').all();
+app.get('/api/courses', requireAuth, (req, res) => {
+  const teacherId = req.user.teacherId;
+  const activeId = getActiveCourseId(teacherId);
+  const courses = db
+    .prepare('SELECT * FROM courses WHERE owner_admin_id = ? ORDER BY created_at DESC')
+    .all(teacherId);
   const enriched = courses.map((c) => {
     const groupCount = db
       .prepare('SELECT COUNT(*) AS cnt FROM groups WHERE course_id = ?')
@@ -352,8 +417,12 @@ app.post('/api/courses', requireAdmin, (req, res) => {
     if (!title || !title.trim()) {
       return res.status(400).json({ error: '请输入课程名称' });
     }
-    const course = createCourse({ title, description, challenges });
-    broadcast('state_changed', { courseId: course.id, reason: 'course_created' });
+    const course = createCourse({ title, description, challenges, ownerAdminId: req.user.id });
+    broadcast('state_changed', {
+      teacherId: req.user.id,
+      courseId: course.id,
+      reason: 'course_created',
+    });
     res.status(201).json({ course });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -362,48 +431,58 @@ app.post('/api/courses', requireAdmin, (req, res) => {
 
 app.post('/api/courses/:id/activate', requireAdmin, (req, res) => {
   const courseId = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
-  if (!existing) return res.status(404).json({ error: '课程不存在' });
+  const existing = db
+    .prepare('SELECT * FROM courses WHERE id = ? AND owner_admin_id = ?')
+    .get(courseId, req.user.id);
+  if (!existing) return res.status(404).json({ error: '课程不存在或无权操作' });
 
   runInTransaction(() => {
-    db.prepare("UPDATE courses SET status = 'archived' WHERE status = 'active'").run();
+    db.prepare(
+      "UPDATE courses SET status = 'archived' WHERE owner_admin_id = ? AND status = 'active'"
+    ).run(req.user.id);
     db.prepare("UPDATE courses SET status = 'active' WHERE id = ?").run(courseId);
-    setSetting('active_course_id', courseId);
+    db.prepare('UPDATE users SET active_course_id = ? WHERE id = ?').run(courseId, req.user.id);
   });
-  broadcast('state_changed', { courseId, reason: 'course_activated' });
+  broadcast('state_changed', {
+    teacherId: req.user.id,
+    courseId,
+    reason: 'course_activated',
+  });
   res.json({ ok: true, activeCourseId: courseId });
 });
 
 // --- ISOLATED READ ENDPOINTS ---
 // 1. My Challenges (Strictly returns ONLY the logged-in leader's own group submissions)
 app.get('/api/my-challenges', requireAuth, (req, res) => {
-  const activeCourseId = getActiveCourseId();
+  const activeCourseId = getActiveCourseId(req.user.teacherId);
   const courseId = req.query.courseId ? Number(req.query.courseId) : activeCourseId;
   const data = getMyChallengesData(courseId, req.user);
-  if (!data) return res.status(404).json({ error: '课程不存在' });
+  if (!data) return res.status(404).json({ error: '课程不存在或无权查看' });
   res.json({ activeCourseId, ...data });
 });
 
-// 2. Plaza (Public showcase of all groups' submissions across challenges)
+// 2. Plaza (Public showcase of all groups' submissions across challenges in this teacher's course)
 app.get('/api/plaza', requireAuth, (req, res) => {
-  const activeCourseId = getActiveCourseId();
+  const activeCourseId = getActiveCourseId(req.user.teacherId);
   const courseId = req.query.courseId ? Number(req.query.courseId) : activeCourseId;
-  const data = getPlazaData(courseId);
-  if (!data) return res.status(404).json({ error: '课程不存在' });
+  const data = getPlazaData(courseId, req.user.teacherId);
+  if (!data) return res.status(404).json({ error: '课程不存在或无权查看' });
   res.json({ activeCourseId, ...data });
 });
 
-// 3. Leaderboard (Scores & rankings only — no artifact URLs)
+// 3. Leaderboard (Scores & rankings only — no artifact URLs, strictly this teacher's course)
 app.get('/api/leaderboard', requireAuth, (req, res) => {
-  const activeCourseId = getActiveCourseId();
+  const activeCourseId = getActiveCourseId(req.user.teacherId);
   const courseId = req.query.courseId ? Number(req.query.courseId) : activeCourseId;
-  const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
-  if (!course) return res.status(404).json({ error: '课程不存在' });
+  const course = db
+    .prepare('SELECT * FROM courses WHERE id = ? AND owner_admin_id = ?')
+    .get(courseId, req.user.teacherId);
+  if (!course) return res.status(404).json({ error: '课程不存在或无权查看' });
   res.json({
     activeCourseId,
     course,
     groups: getLeaderboard(courseId),
-    totalGroupsInApp: getTotalGroupCount(),
+    totalGroupsInApp: getTotalGroupCount(req.user.teacherId),
     maxTotalGroups: MAX_TOTAL_GROUPS,
   });
 });
@@ -411,8 +490,14 @@ app.get('/api/leaderboard', requireAuth, (req, res) => {
 // --- Challenges (Admin only) ---
 app.patch('/api/challenges/:id', requireAdmin, (req, res) => {
   const challengeId = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM challenges WHERE id = ?').get(challengeId);
-  if (!existing) return res.status(404).json({ error: '挑战不存在' });
+  const existing = db
+    .prepare(
+      `SELECT ch.* FROM challenges ch
+       JOIN courses c ON c.id = ch.course_id
+       WHERE ch.id = ? AND c.owner_admin_id = ?`
+    )
+    .get(challengeId, req.user.id);
+  if (!existing) return res.status(404).json({ error: '挑战不存在或无权操作' });
 
   const { title, description, status } = req.body || {};
   const now = Date.now();
@@ -438,7 +523,11 @@ app.patch('/api/challenges/:id', requireAdmin, (req, res) => {
     ).run(newTitle, newDesc, newStatus, openedAt, closedAt, challengeId);
   });
 
-  broadcast('state_changed', { courseId: existing.course_id, reason: 'challenge_updated' });
+  broadcast('state_changed', {
+    teacherId: req.user.id,
+    courseId: existing.course_id,
+    reason: 'challenge_updated',
+  });
   const updated = db.prepare('SELECT * FROM challenges WHERE id = ?').get(challengeId);
   res.json({ challenge: updated });
 });
@@ -447,8 +536,9 @@ app.patch('/api/challenges/:id', requireAdmin, (req, res) => {
 app.post('/api/groups', requireAuth, (req, res) => {
   try {
     const { courseId, name } = req.body || {};
-    const targetCourseId = courseId ? Number(courseId) : getActiveCourseId();
-    const trimmedName = String(name || '').trim();
+    const teacherId = req.user.teacherId;
+    const targetCourseId = courseId ? Number(courseId) : getActiveCourseId(teacherId);
+    const trimmedName = String(name || req.user.username || '').trim();
 
     if (!trimmedName) {
       return res.status(400).json({ error: '请输入小组名称' });
@@ -458,25 +548,17 @@ app.post('/api/groups', requireAuth, (req, res) => {
     }
 
     const group = runInTransaction(() => {
-      if (getTotalGroupCount() >= MAX_TOTAL_GROUPS) {
-        throw Object.assign(
-          new Error(`已达到应用最大组别上限（共 ${MAX_TOTAL_GROUPS} 组），无法继续创建`),
-          { statusCode: 400 }
-        );
-      }
-
-      const course = db.prepare('SELECT id FROM courses WHERE id = ?').get(targetCourseId);
-      if (!course) throw Object.assign(new Error('课程不存在'), { statusCode: 404 });
+      const course = db
+        .prepare('SELECT id FROM courses WHERE id = ? AND owner_admin_id = ?')
+        .get(targetCourseId, teacherId);
+      if (!course) throw Object.assign(new Error('课程不存在或不属于当前老师'), { statusCode: 404 });
 
       if (req.user.role !== 'admin') {
         const alreadyOwned = db
-          .prepare('SELECT id, group_number, name FROM groups WHERE course_id = ? AND owner_user_id = ?')
+          .prepare('SELECT * FROM groups WHERE course_id = ? AND owner_user_id = ?')
           .get(targetCourseId, req.user.id);
         if (alreadyOwned) {
-          throw Object.assign(
-            new Error(`你在本节课已创建了「第 ${alreadyOwned.group_number} 组 · ${alreadyOwned.name}」`),
-            { statusCode: 400 }
-          );
+          return alreadyOwned;
         }
       }
 
@@ -504,7 +586,11 @@ app.post('/api/groups', requireAuth, (req, res) => {
       return db.prepare('SELECT * FROM groups WHERE id = ?').get(Number(info.lastInsertRowid));
     });
 
-    broadcast('state_changed', { courseId: targetCourseId, reason: 'group_created' });
+    broadcast('state_changed', {
+      teacherId,
+      courseId: targetCourseId,
+      reason: 'group_created',
+    });
     res.status(201).json({ group });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -513,15 +599,25 @@ app.post('/api/groups', requireAuth, (req, res) => {
 
 app.delete('/api/groups/:id', requireAdmin, (req, res) => {
   const groupId = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
-  if (!existing) return res.status(404).json({ error: '小组不存在' });
+  const existing = db
+    .prepare(
+      `SELECT g.* FROM groups g
+       JOIN courses c ON c.id = g.course_id
+       WHERE g.id = ? AND c.owner_admin_id = ?`
+    )
+    .get(groupId, req.user.id);
+  if (!existing) return res.status(404).json({ error: '小组不存在或无权操作' });
 
   // Clean up uploaded files belonging to this group
   const subs = db.prepare('SELECT content_url FROM submissions WHERE group_id = ?').all(groupId);
   subs.forEach((s) => removeUploadedFileByUrl(s.content_url));
 
   db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
-  broadcast('state_changed', { courseId: existing.course_id, reason: 'group_deleted' });
+  broadcast('state_changed', {
+    teacherId: req.user.id,
+    courseId: existing.course_id,
+    reason: 'group_deleted',
+  });
   res.json({ ok: true });
 });
 
@@ -559,8 +655,14 @@ app.post('/api/submissions', requireAuth, upload.single('file'), (req, res) => {
     let oldContentUrlToDelete = null;
 
     const result = runInTransaction(() => {
-      const challenge = db.prepare('SELECT * FROM challenges WHERE id = ?').get(challengeId);
-      if (!challenge) throw Object.assign(new Error('挑战不存在'), { statusCode: 404 });
+      const challenge = db
+        .prepare(
+          `SELECT ch.*, c.owner_admin_id FROM challenges ch
+           JOIN courses c ON c.id = ch.course_id
+           WHERE ch.id = ? AND c.owner_admin_id = ?`
+        )
+        .get(challengeId, req.user.teacherId);
+      if (!challenge) throw Object.assign(new Error('挑战不存在或无权提交'), { statusCode: 404 });
       if (challenge.status !== 'open') {
         throw Object.assign(
           new Error(
@@ -638,6 +740,7 @@ app.post('/api/submissions', requireAuth, upload.single('file'), (req, res) => {
           ).run(challenge.course_id, groupId, challengeId, submissionId, reason, now);
 
           celebrationEvent = {
+            teacherId: challenge.owner_admin_id,
             type: 'FIRST_SUBMIT',
             courseId: challenge.course_id,
             groupNumber: group.group_number,
@@ -657,6 +760,7 @@ app.post('/api/submissions', requireAuth, upload.single('file'), (req, res) => {
         .get(challengeId, submission.submitted_at);
 
       return {
+        teacherId: challenge.owner_admin_id,
         courseId: challenge.course_id,
         submission: {
           ...submission,
@@ -673,7 +777,11 @@ app.post('/api/submissions', requireAuth, upload.single('file'), (req, res) => {
       removeUploadedFileByUrl(oldContentUrlToDelete);
     }
 
-    broadcast('state_changed', { courseId: result.courseId, reason: 'submission_created' });
+    broadcast('state_changed', {
+      teacherId: result.teacherId,
+      courseId: result.courseId,
+      reason: 'submission_created',
+    });
     if (celebrationEvent) broadcast('celebration', celebrationEvent);
     res.status(201).json(result);
   } catch (err) {
@@ -689,8 +797,14 @@ app.post('/api/submissions/:id/toggle-best', requireAdmin, (req, res) => {
 
   try {
     const result = runInTransaction(() => {
-      const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(submissionId);
-      if (!sub) throw Object.assign(new Error('提交记录不存在'), { statusCode: 404 });
+      const sub = db
+        .prepare(
+          `SELECT s.* FROM submissions s
+           JOIN courses c ON c.id = s.course_id
+           WHERE s.id = ? AND c.owner_admin_id = ?`
+        )
+        .get(submissionId, req.user.id);
+      if (!sub) throw Object.assign(new Error('提交记录不存在或无权操作'), { statusCode: 404 });
 
       const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(sub.group_id);
       const challenge = db.prepare('SELECT * FROM challenges WHERE id = ?').get(sub.challenge_id);
@@ -712,6 +826,7 @@ app.post('/api/submissions/:id/toggle-best', requireAdmin, (req, res) => {
         ).run(sub.course_id, sub.group_id, sub.challenge_id, submissionId, reason, now);
 
         celebrationEvent = {
+          teacherId: req.user.id,
           type: 'BEST_WORK',
           courseId: sub.course_id,
           groupNumber: group.group_number,
@@ -724,7 +839,11 @@ app.post('/api/submissions/:id/toggle-best', requireAdmin, (req, res) => {
       }
     });
 
-    broadcast('state_changed', { courseId: result.courseId, reason: 'best_toggled' });
+    broadcast('state_changed', {
+      teacherId: req.user.id,
+      courseId: result.courseId,
+      reason: 'best_toggled',
+    });
     if (celebrationEvent) broadcast('celebration', celebrationEvent);
     res.json({ ok: true, is_best: result.is_best });
   } catch (err) {
@@ -734,13 +853,23 @@ app.post('/api/submissions/:id/toggle-best', requireAdmin, (req, res) => {
 
 app.delete('/api/submissions/:id', requireAdmin, (req, res) => {
   const submissionId = Number(req.params.id);
-  const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(submissionId);
-  if (!sub) return res.status(404).json({ error: '提交记录不存在' });
+  const sub = db
+    .prepare(
+      `SELECT s.* FROM submissions s
+       JOIN courses c ON c.id = s.course_id
+       WHERE s.id = ? AND c.owner_admin_id = ?`
+    )
+    .get(submissionId, req.user.id);
+  if (!sub) return res.status(404).json({ error: '提交记录不存在或无权操作' });
 
   db.prepare('DELETE FROM submissions WHERE id = ?').run(submissionId);
   removeUploadedFileByUrl(sub.content_url);
 
-  broadcast('state_changed', { courseId: sub.course_id, reason: 'submission_deleted' });
+  broadcast('state_changed', {
+    teacherId: req.user.id,
+    courseId: sub.course_id,
+    reason: 'submission_deleted',
+  });
   res.json({ ok: true });
 });
 
@@ -751,21 +880,39 @@ app.post('/api/scores/manual', requireAdmin, (req, res) => {
     return res.status(400).json({ error: '请输入有效的非零分值' });
   }
 
-  const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(Number(groupId));
-  if (!group) return res.status(404).json({ error: '小组不存在' });
+  const group = db
+    .prepare(
+      `SELECT g.* FROM groups g
+       JOIN courses c ON c.id = g.course_id
+       WHERE g.id = ? AND c.owner_admin_id = ?`
+    )
+    .get(Number(groupId), req.user.id);
+  if (!group) return res.status(404).json({ error: '小组不存在或无权操作' });
   const targetCourseId = courseId ? Number(courseId) : group.course_id;
+  if (targetCourseId !== group.course_id) {
+    const ownedCourse = db
+      .prepare('SELECT id FROM courses WHERE id = ? AND owner_admin_id = ?')
+      .get(targetCourseId, req.user.id);
+    if (!ownedCourse) return res.status(403).json({ error: '课程不存在或无权操作' });
+  }
 
   db.prepare(
     `INSERT INTO score_logs (course_id, group_id, type, points, reason, created_at)
      VALUES (?, ?, 'MANUAL', ?, ?, ?)`
   ).run(targetCourseId, group.id, pts, String(reason || '').trim() || '老师调分', Date.now());
 
-  broadcast('state_changed', { courseId: targetCourseId, reason: 'manual_score' });
+  broadcast('state_changed', {
+    teacherId: req.user.id,
+    courseId: targetCourseId,
+    reason: 'manual_score',
+  });
   res.json({ ok: true });
 });
 
-app.get('/api/export-all-scores', requireAdmin, (_req, res) => {
-  const courses = db.prepare('SELECT id, title, created_at FROM courses ORDER BY created_at ASC').all();
+app.get('/api/export-all-scores', requireAdmin, (req, res) => {
+  const courses = db
+    .prepare('SELECT id, title, created_at FROM courses WHERE owner_admin_id = ? ORDER BY created_at ASC')
+    .all(req.user.id);
   const rows = db
     .prepare(
       `SELECT
@@ -780,19 +927,22 @@ app.get('/api/export-all-scores', requireAdmin, (_req, res) => {
         COALESCE(SUM(sl.points), 0) AS course_total
       FROM users u
       JOIN groups g ON g.owner_user_id = u.id
+      JOIN courses c ON c.id = g.course_id AND c.owner_admin_id = ?
       LEFT JOIN score_logs sl ON sl.group_id = g.id AND sl.course_id = g.course_id
       LEFT JOIN challenges ch ON ch.id = sl.challenge_id
-      WHERE u.role = 'leader'
+      WHERE u.role = 'leader' AND u.teacher_id = ?
       GROUP BY u.id, u.username, g.course_id, g.group_number`
     )
-    .all();
+    .all(req.user.id, req.user.id);
   res.json({ courses, rows });
 });
 
 app.get('/api/courses/:id/export', requireAdmin, (req, res) => {
   const courseId = Number(req.params.id);
-  const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
-  if (!course) return res.status(404).send('课程不存在');
+  const course = db
+    .prepare('SELECT * FROM courses WHERE id = ? AND owner_admin_id = ?')
+    .get(courseId, req.user.id);
+  if (!course) return res.status(404).send('课程不存在或无权操作');
   const groups = getLeaderboard(courseId);
 
   const escapeCsv = (val) => {

@@ -25,9 +25,11 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT NOT NULL UNIQUE,
+    username TEXT NOT NULL,
     password_hash TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL DEFAULT 'leader',
+    teacher_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    active_course_id INTEGER,
     created_at INTEGER NOT NULL
   );
 
@@ -42,6 +44,7 @@ db.exec(`
     title TEXT NOT NULL,
     description TEXT DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active',
+    owner_admin_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     created_at INTEGER NOT NULL
   );
 
@@ -105,6 +108,65 @@ if (!groupCols.some((c) => c.name === 'owner_user_id')) {
   db.exec('ALTER TABLE groups ADD COLUMN owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
 }
 
+const courseCols = db.prepare('PRAGMA table_info(courses)').all();
+if (!courseCols.some((c) => c.name === 'owner_admin_id')) {
+  db.exec('ALTER TABLE courses ADD COLUMN owner_admin_id INTEGER REFERENCES users(id) ON DELETE CASCADE');
+}
+
+// Migrate legacy users table (which had global UNIQUE on username) to multi-teacher schema
+const usersTableMeta = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+  .get();
+const userCols = db.prepare('PRAGMA table_info(users)').all();
+const needsUsersMigration =
+  !userCols.some((c) => c.name === 'teacher_id') ||
+  !userCols.some((c) => c.name === 'active_course_id') ||
+  (usersTableMeta && /username\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(usersTableMeta.sql));
+
+if (needsUsersMigration) {
+  const hasTeacherId = userCols.some((c) => c.name === 'teacher_id');
+  const hasActiveCourseId = userCols.some((c) => c.name === 'active_course_id');
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    db.exec(`
+      CREATE TABLE users_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        password_hash TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL DEFAULT 'leader',
+        teacher_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        active_course_id INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO users_new (id, username, password_hash, role, teacher_id, active_course_id, created_at)
+      SELECT id, username, password_hash, role,
+        ${hasTeacherId ? 'teacher_id' : 'NULL'},
+        ${hasActiveCourseId ? 'active_course_id' : 'NULL'},
+        created_at
+      FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_new RENAME TO users;
+    `);
+    db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch (_) {}
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_users_admin_username
+    ON users (LOWER(username)) WHERE role = 'admin';
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_users_leader_teacher_username
+    ON users (teacher_id, LOWER(username)) WHERE role = 'leader';
+  CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner_admin_id, created_at DESC);
+`);
+
 /**
  * Salted scrypt password hashing (backward-compatible with legacy sha256 hashes)
  */
@@ -155,13 +217,25 @@ function setSetting(key, value) {
   ).run(key, String(value));
 }
 
+function getDefaultTeacherId() {
+  const row = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1").get();
+  return row ? Number(row.id) : null;
+}
+
 function ensureAdminAccount() {
-  const existing = db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get();
-  if (!existing) {
-    db.prepare(
-      'INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)'
-    ).run('admin', hashPassword('admin123'), 'admin', Date.now());
+  let admin = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1").get();
+  if (!admin) {
+    const info = db
+      .prepare('INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)')
+      .run('admin', hashPassword('admin123'), 'admin', Date.now());
+    admin = { id: Number(info.lastInsertRowid) };
   }
+  const defaultAdminId = Number(admin.id);
+  db.prepare('UPDATE courses SET owner_admin_id = ? WHERE owner_admin_id IS NULL').run(defaultAdminId);
+  db.prepare("UPDATE users SET teacher_id = ? WHERE role = 'leader' AND teacher_id IS NULL").run(
+    defaultAdminId
+  );
+  return defaultAdminId;
 }
 
 function createSession(userId) {
@@ -176,20 +250,21 @@ function createSession(userId) {
 
 function getUserByToken(token) {
   if (!token) return null;
-  return (
-    db
-      .prepare(
-        `SELECT u.id, u.username, u.role
-         FROM sessions s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.token = ?`
-      )
-      .get(token) || null
-  );
+  const row = db
+    .prepare(
+      `SELECT u.id, u.username, u.role,
+        CASE WHEN u.role = 'admin' THEN u.id ELSE u.teacher_id END AS teacherId
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = ?`
+    )
+    .get(token);
+  return row || null;
 }
 
-function createCourse({ title, description = '', challenges = null }) {
+function createCourse({ title, description = '', challenges = null, ownerAdminId = null }) {
   const now = Date.now();
+  const teacherId = Number(ownerAdminId || getDefaultTeacherId());
   const defaultChallenges =
     Array.isArray(challenges) && challenges.length > 0
       ? challenges
@@ -200,11 +275,15 @@ function createCourse({ title, description = '', challenges = null }) {
         ];
 
   return runInTransaction(() => {
-    db.prepare("UPDATE courses SET status = 'archived' WHERE status = 'active'").run();
+    db.prepare(
+      "UPDATE courses SET status = 'archived' WHERE owner_admin_id = ? AND status = 'active'"
+    ).run(teacherId);
 
     const res = db
-      .prepare('INSERT INTO courses (title, description, status, created_at) VALUES (?, ?, ?, ?)')
-      .run(title.trim(), description.trim(), 'active', now);
+      .prepare(
+        'INSERT INTO courses (title, description, status, owner_admin_id, created_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run(title.trim(), description.trim(), 'active', teacherId, now);
     const courseId = Number(res.lastInsertRowid);
 
     const insertChallenge = db.prepare(
@@ -220,7 +299,7 @@ function createCourse({ title, description = '', challenges = null }) {
       );
     });
 
-    setSetting('active_course_id', courseId);
+    db.prepare('UPDATE users SET active_course_id = ? WHERE id = ?').run(courseId, teacherId);
     return getCourseSummary(courseId);
   });
 }
@@ -238,30 +317,86 @@ function getCourseSummary(courseId) {
   return { ...course, ...stats };
 }
 
-function ensureInitialCourse() {
-  const count = db.prepare('SELECT COUNT(*) AS cnt FROM courses').get().cnt;
+function ensureInitialCourse(ownerAdminId = null) {
+  const teacherId = Number(ownerAdminId || getDefaultTeacherId());
+  if (!teacherId) return null;
+  const count = db
+    .prepare('SELECT COUNT(*) AS cnt FROM courses WHERE owner_admin_id = ?')
+    .get(teacherId).cnt;
   if (count === 0) {
     const today = new Date().toISOString().slice(0, 10);
-    createCourse({
+    const created = createCourse({
       title: `实战培训课 (${today})`,
       description: '',
+      ownerAdminId: teacherId,
     });
-  } else {
-    const activeId = getSetting('active_course_id');
-    if (!activeId || !db.prepare('SELECT id FROM courses WHERE id = ?').get(Number(activeId))) {
-      const latest = db.prepare('SELECT id FROM courses ORDER BY created_at DESC LIMIT 1').get();
-      if (latest) setSetting('active_course_id', latest.id);
+    return created.id;
+  }
+
+  const adminRow = db.prepare('SELECT active_course_id FROM users WHERE id = ?').get(teacherId);
+  let activeId = adminRow?.active_course_id ? Number(adminRow.active_course_id) : null;
+  if (
+    !activeId ||
+    !db
+      .prepare('SELECT id FROM courses WHERE id = ? AND owner_admin_id = ?')
+      .get(activeId, teacherId)
+  ) {
+    const legacySetting = Number(getSetting('active_course_id', '0'));
+    if (
+      legacySetting &&
+      db
+        .prepare('SELECT id FROM courses WHERE id = ? AND owner_admin_id = ?')
+        .get(legacySetting, teacherId)
+    ) {
+      activeId = legacySetting;
+    } else {
+      const latest = db
+        .prepare('SELECT id FROM courses WHERE owner_admin_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(teacherId);
+      activeId = latest ? Number(latest.id) : null;
+    }
+    if (activeId) {
+      db.prepare('UPDATE users SET active_course_id = ? WHERE id = ?').run(activeId, teacherId);
     }
   }
+  return activeId;
 }
 
-function getActiveCourseId() {
-  ensureInitialCourse();
-  return Number(getSetting('active_course_id'));
+function getActiveCourseId(teacherId = null) {
+  const tid = Number(teacherId || getDefaultTeacherId());
+  return ensureInitialCourse(tid);
 }
 
-function getTotalGroupCount() {
-  return Number(db.prepare('SELECT COUNT(*) AS cnt FROM groups').get().cnt);
+function getTeacherInfo(teacherId = null) {
+  let teacher = null;
+  if (teacherId) {
+    teacher = db
+      .prepare("SELECT id, username FROM users WHERE id = ? AND role = 'admin'")
+      .get(Number(teacherId));
+  }
+  if (!teacher) {
+    const defaultId = getDefaultTeacherId();
+    teacher = db
+      .prepare("SELECT id, username FROM users WHERE id = ? AND role = 'admin'")
+      .get(defaultId);
+  }
+  if (!teacher) return null;
+  const activeCid = getActiveCourseId(teacher.id);
+  const course = activeCid ? db.prepare('SELECT title FROM courses WHERE id = ?').get(activeCid) : null;
+  return {
+    teacherId: Number(teacher.id),
+    teacherName: teacher.username,
+    courseTitle: course?.title || '',
+  };
+}
+
+function getTotalGroupCount(teacherId = null) {
+  const tid = Number(teacherId || getDefaultTeacherId());
+  return Number(
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'leader' AND teacher_id = ?")
+      .get(tid).cnt
+  );
 }
 
 function getChallengesWithCounts(courseId) {
@@ -306,7 +441,9 @@ function getLeaderboard(courseId) {
 }
 
 function getMyChallengesData(courseId, user) {
-  const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
+  const course = db
+    .prepare('SELECT * FROM courses WHERE id = ? AND owner_admin_id = ?')
+    .get(courseId, user.teacherId);
   if (!course) return null;
 
   const challenges = getChallengesWithCounts(courseId);
@@ -343,13 +480,15 @@ function getMyChallengesData(courseId, user) {
     groupCount,
     myGroup,
     mySubmissions,
-    totalGroupsInApp: getTotalGroupCount(),
+    totalGroupsInApp: getTotalGroupCount(user.teacherId),
     maxTotalGroups: MAX_TOTAL_GROUPS,
   };
 }
 
-function getPlazaData(courseId) {
-  const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
+function getPlazaData(courseId, teacherId) {
+  const course = db
+    .prepare('SELECT * FROM courses WHERE id = ? AND owner_admin_id = ?')
+    .get(courseId, teacherId);
   if (!course) return null;
 
   const challenges = getChallengesWithCounts(courseId);
@@ -418,6 +557,8 @@ module.exports = {
   getUserByToken,
   createCourse,
   getCourseSummary,
+  getDefaultTeacherId,
+  getTeacherInfo,
   getActiveCourseId,
   getTotalGroupCount,
   getLeaderboard,

@@ -55,6 +55,14 @@ function getStoragePathFromPublicUrl(url) {
   return decodeURIComponent(url.slice(idx + marker.length));
 }
 
+export async function getTeacherInfo(teacherId = null) {
+  if (isCloudMode) {
+    return rpc('rpc_get_teacher_info', { p_teacher_id: teacherId ? Number(teacherId) : null });
+  }
+  const qs = teacherId ? `?teacherId=${encodeURIComponent(teacherId)}` : '';
+  return apiFetch(`/api/teacher-info${qs}`);
+}
+
 export async function getMe() {
   const token = getToken();
   if (!token) return { user: null };
@@ -64,18 +72,24 @@ export async function getMe() {
   return apiFetch('/api/auth/me');
 }
 
-export async function login({ username, password, mode }) {
+export async function login({ username, password, mode, teacherId = null }) {
   if (isCloudMode) {
     return rpc('rpc_login', {
       p_username: username,
       p_password: password,
       p_mode: mode,
+      p_teacher_id: teacherId ? Number(teacherId) : null,
     });
   }
   return apiFetch('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password, mode }),
+    body: JSON.stringify({
+      username,
+      password,
+      mode,
+      teacherId: teacherId ? Number(teacherId) : null,
+    }),
   });
 }
 
@@ -91,9 +105,11 @@ export async function logout() {
   setToken('');
 }
 
-export async function getNetworkQr() {
+export async function getNetworkQr(teacherId = null) {
   if (isCloudMode) {
-    const baseUrl = window.location.origin;
+    const baseUrl = teacherId
+      ? `${window.location.origin}/?t=${encodeURIComponent(teacherId)}`
+      : window.location.origin;
     const qrDataUrl = await QRCode.toDataURL(baseUrl, {
       width: 420,
       margin: 2,
@@ -101,7 +117,8 @@ export async function getNetworkQr() {
     });
     return { baseUrl, qrDataUrl };
   }
-  return apiFetch('/api/network');
+  const qs = teacherId ? `?teacherId=${encodeURIComponent(teacherId)}` : '';
+  return apiFetch(`/api/network${qs}`);
 }
 
 export async function getCourses() {
