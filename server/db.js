@@ -12,7 +12,7 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 const DB_PATH = path.join(DATA_DIR, 'training.db');
 const db = new DatabaseSync(DB_PATH);
 
-const MAX_TOTAL_GROUPS = 100;
+const MAX_TOTAL_GROUPS = 200;
 
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');

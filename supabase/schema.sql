@@ -280,8 +280,8 @@ BEGIN
     END IF;
 
     SELECT COUNT(*) INTO v_leader_count FROM public.users WHERE role = 'leader';
-    IF v_leader_count >= 100 THEN
-      RAISE EXCEPTION '已达到应用最大组别上限（共 100 组），无法继续创建新组';
+    IF v_leader_count >= 200 THEN
+      RAISE EXCEPTION '已达到应用最大组别上限（共 200 组），无法继续创建新组';
     END IF;
 
     INSERT INTO public.users (username, password_hash, role, created_at)
@@ -553,7 +553,7 @@ BEGIN
     'myGroup', v_my_group,
     'mySubmissions', v_my_subs,
     'totalGroupsInApp', v_leader_count,
-    'maxTotalGroups', 100
+    'maxTotalGroups', 200
   );
 END;
 $$;
@@ -656,7 +656,7 @@ BEGIN
     'course', to_jsonb(v_course),
     'groups', v_groups,
     'totalGroupsInApp', v_leader_count,
-    'maxTotalGroups', 100
+    'maxTotalGroups', 200
   );
 END;
 $$;
